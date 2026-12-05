@@ -1844,10 +1844,14 @@ bool prefill_chunk(const Model& model, KVCache& cache,
     [enc endEncoding];
     [cb commit];
     [cb waitUntilCompleted];
+    if (cb.status != MTLCommandBufferStatusCompleted)
+        throw std::runtime_error("MPS prefill: Metal command failed");
 
     std::memcpy(logits_out.data(), [g_plan.logits contents],
                 g_plan.vocab * sizeof(float));
     cache.len = pos0 + S;
+    if (std::getenv("DAMASCUS_TRACE_PREFILL"))
+        std::fprintf(stderr, "[prefill] Metal MPS, %zu rows\n", S);
     return true;
 }
 
