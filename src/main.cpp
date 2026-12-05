@@ -252,6 +252,14 @@ static std::vector<int32_t> history_draft(std::span<const int32_t> history,
     return draft;
 }
 
+static std::size_t empty_draft_burst_size() {
+    const char* value = std::getenv("DAMASCUS_EMPTY_DRAFT_BURST");
+    if (value && std::strcmp(value, "0") == 0) return 0;
+    if (value && std::strcmp(value, "4") == 0) return 4;
+    if (value && std::strcmp(value, "16") == 0) return 16;
+    return 8;
+}
+
 // Fill an output span after prefill's first sample. Rejected draft KV rows
 // lie beyond cache.len and will be overwritten by the next model call.
 static void generate_tail(const Model& model, KVCache& cache,
@@ -269,15 +277,27 @@ static void generate_tail(const Model& model, KVCache& cache,
         history.push_back(last);
     }
     unsigned trials = 0, matches = 0;
+    constexpr unsigned empty_draft_limit = 3;
+    const std::size_t burst_size = empty_draft_burst_size();
+    unsigned consecutive_empty = 0;
+    std::size_t empty_probes = 0, empty_bursts = 0;
     const bool trace = std::getenv("DAMASCUS_TRACE_DECODE") != nullptr;
     std::size_t fallback_steps = 0;
     std::size_t verified_batches = 0, matched_tokens = 0;
     while (!output.empty()) {
         std::size_t count = 0;
         const bool backoff = trials >= 4 && matches < 2;
+        bool empty_backoff = false;
         if (drafting && !backoff && output.size() >= 2) {
             auto draft = history_draft(history, std::min<std::size_t>(7, output.size() - 1));
-            if (!draft.empty()) {
+            if (draft.empty()) {
+                ++empty_probes;
+                if (burst_size && ++consecutive_empty == empty_draft_limit) {
+                    empty_backoff = true;
+                    consecutive_empty = 0;
+                }
+            } else {
+                consecutive_empty = 0;
                 draft.insert(draft.begin(), last);
                 drafting = gpu::verify_draft(model, cache, draft, output, count);
                 if (count) {
@@ -291,14 +311,23 @@ static void generate_tail(const Model& model, KVCache& cache,
         }
         if (count == 0) {
             std::size_t steps = 512;
-            if (drafting) steps = backoff ? 16 : 1;
-            if (backoff) trials = matches = 0;
+            if (drafting) {
+                steps = 1;
+                if (backoff) steps = 16;
+                if (empty_backoff) steps = burst_size;
+            }
+            if (backoff) {
+                trials = matches = 0;
+                consecutive_empty = 0;
+            }
             count = std::min(steps, output.size());
             if (!gpu::decode_chain(model, cache, last, output.first(count))) {
                 ++fallback_steps;
                 auto logits = forward_chunk(model, cache, {&last, 1});
                 output.front() = argmax(logits.data(), logits.size());
                 count = 1;
+            } else if (empty_backoff) {
+                ++empty_bursts;
             }
         }
         if (drafting) {
@@ -311,6 +340,8 @@ static void generate_tail(const Model& model, KVCache& cache,
     if (trace) {
         std::fprintf(stderr, "[decode] %zu verification batches, %zu matched draft tokens\n",
                      verified_batches, matched_tokens);
+        std::fprintf(stderr, "[decode] %zu empty draft probes, %zu empty draft bursts\n",
+                     empty_probes, empty_bursts);
         if (fallback_steps != 0)
             std::fprintf(stderr, "[decode] %zu fallback steps\n", fallback_steps);
     }
