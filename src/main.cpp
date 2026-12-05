@@ -41,6 +41,7 @@ static void print_usage(const char* prog) {
                  "  --generate-bos <path> <n> <text> generate with the model BOS token\n"
                  "  --generate-ref <path> <n> <text> greedy-decode n tokens (full recompute; reference)\n"
                  "  --bench <path> [pp] [tg] [reps]  prefill/decode throughput (default 64 32 3)\n"
+                 "  --bench-resident <path> <reps> <same|mixed> <text>  resident first-token latency\n"
                  "  --version                print version and exit\n",
                  prog);
 }
@@ -268,6 +269,8 @@ static void generate_tail(const Model& model, KVCache& cache,
         history.push_back(last);
     }
     unsigned trials = 0, matches = 0;
+    const bool trace = std::getenv("DAMASCUS_TRACE_DECODE") != nullptr;
+    std::size_t fallback_steps = 0;
     std::size_t verified_batches = 0, matched_tokens = 0;
     while (!output.empty()) {
         std::size_t count = 0;
@@ -292,6 +295,7 @@ static void generate_tail(const Model& model, KVCache& cache,
             if (backoff) trials = matches = 0;
             count = std::min(steps, output.size());
             if (!gpu::decode_chain(model, cache, last, output.first(count))) {
+                ++fallback_steps;
                 auto logits = forward_chunk(model, cache, {&last, 1});
                 output.front() = argmax(logits.data(), logits.size());
                 count = 1;
@@ -304,9 +308,12 @@ static void generate_tail(const Model& model, KVCache& cache,
         last = output[count - 1];
         output = output.subspan(count);
     }
-    if (std::getenv("DAMASCUS_TRACE_DECODE"))
+    if (trace) {
         std::fprintf(stderr, "[decode] %zu verification batches, %zu matched draft tokens\n",
                      verified_batches, matched_tokens);
+        if (fallback_steps != 0)
+            std::fprintf(stderr, "[decode] %zu fallback steps\n", fallback_steps);
+    }
 }
 
 // Greedy generation. use_kv=true: prefill once, then one forward_chunk per
@@ -382,6 +389,44 @@ static int run_generate(const char* path, int n_gen, const std::string& text,
         return EXIT_SUCCESS;
     } catch (const std::exception& e) {
         std::fprintf(stderr, "error: generate failed: %s\n", e.what());
+        return EXIT_FAILURE;
+    }
+}
+
+// Warm a resident model once, then time independent requests through sampling.
+static int run_bench_resident(const char* path, int reps, bool mixed,
+                              const std::string& text) {
+    try {
+        const GGUFModel gguf = load_gguf(path);
+        const Tokenizer tok(gguf.tokenizer);
+        const Model model(gguf);
+        if (!gpu::init(model.mapping())) {
+            std::fprintf(stderr, "error: resident benchmark requires Metal\n");
+            return EXIT_FAILURE;
+        }
+
+        const std::string warm_text = mixed
+            ? "A resident inference engine processes short and long requests over its lifetime. "
+              "This warmup uses a longer prompt so the matrix prefill path is initialized."
+            : text;
+        const auto warm_ids = tok.encode(warm_text, true);
+        const auto prompt_size = tok.encode(text, true).size();
+        KVCache cache = make_cache(model, std::max(warm_ids.size(), prompt_size) + 1);
+        forward_chunk(model, cache, warm_ids);
+
+        for (int r = 0; r < reps; ++r) {
+            const auto start = std::chrono::steady_clock::now();
+            cache.len = 0;
+            const auto ids = tok.encode(text, true);
+            const auto logits = forward_chunk(model, cache, ids);
+            const auto token = argmax(logits.data(), logits.size());
+            const double ms = ms_since(start);
+            std::printf("resident: %zu prompt tokens, first %d, %.6f ms\n",
+                        ids.size(), static_cast<int>(token), ms);
+        }
+        return EXIT_SUCCESS;
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "error: resident benchmark failed: %s\n", e.what());
         return EXIT_FAILURE;
     }
 }
@@ -575,6 +620,19 @@ int main(int argc, char** argv) {
         return run_generate(argv[2], std::atoi(argv[3]), join_args(argc, argv, 4),
                             std::strcmp(argv[1], "--generate-ref") != 0,
                             std::strcmp(argv[1], "--generate-bos") == 0);
+    }
+
+    if (std::strcmp(argv[1], "--bench-resident") == 0) {
+        char* end = nullptr;
+        const long reps = argc >= 4 ? std::strtol(argv[3], &end, 10) : 0;
+        const std::string profile = argc >= 5 ? argv[4] : "";
+        if (argc < 6 || reps < 1 || reps > 10000 || end == nullptr || *end != '\0' ||
+            (profile != "same" && profile != "mixed")) {
+            print_usage(argv[0]);
+            return EXIT_FAILURE;
+        }
+        return run_bench_resident(argv[2], static_cast<int>(reps), profile == "mixed",
+                                  join_args(argc, argv, 5));
     }
 
     if (std::strcmp(argv[1], "--bench") == 0) {
